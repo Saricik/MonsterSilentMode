@@ -108,3 +108,7 @@ Double-click **`Uninstall.bat`**:
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+---
+
+> **Note:** Developed with AI-assisted coding and tested on real **Monster Tulpar T6 V3.3** hardware.
