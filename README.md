@@ -31,7 +31,10 @@
 
 Setup automatically creates the separate **`Monster Silent Battery`** power plan and adds the **`Performance`** *(or **`Silent`**, if already in quiet mode)* shortcut with the custom green M icon to your Desktop.
 
-> **Note:** Keep the extracted folder in place so the Desktop shortcut can access the script and icon.
+> **Notes:**
+> - Keep the extracted folder in place so the Desktop shortcut can access the script and icon.
+> - Because downloaded ZIP files are marked by Windows, SmartScreen may show a prompt when launching `Install.bat` — click **More info → Run anyway** (or right-click the ZIP → **Properties → Unblock** before extracting).
+> - Run from a Windows Administrator account (or enter Administrator credentials at the UAC prompt). On standard non-admin accounts, per-user settings (`HKCU`) should match the account using the Desktop shortcut.
 
 ---
 
@@ -52,8 +55,8 @@ Applied **only** to the dedicated `Monster Silent Battery` plan — the built-in
 | Setting | On Battery (DC) | Plugged In (AC) | Purpose |
 |---|---|---|---|
 | Processor Boost (`PERFBOOSTMODE`) | Disabled (`0`) | Efficient Enabled (`3`) | Eliminates unnecessary clock spikes, heat, and fan noise |
-| Max Processor State | `60%` | `75%` | Lower power draw while on battery |
-| Min Processor State | `5%` | `5%` | Allows lowest idle clocks |
+| Max Processor State (`PROCTHROTTLEMAX` / `PROCTHROTTLEMAX1`) | `60%` | `75%` | Lower power draw on both E-cores and hybrid Intel P-cores while on battery |
+| Min Processor State (`PROCTHROTTLEMIN` / `PROCTHROTTLEMIN1`) | `5%` | `5%` | Allows lowest idle clocks across core classes |
 | Energy Performance Preference (`PERFEPP` / `PERFEPP1`) | `90%` | `75%` | Favors efficiency on Intel P/E cores and AMD CPUs |
 | System Cooling Policy | Passive (`0`) | Passive (`0`) | Throttles slightly before spinning up fans |
 | PCIe ASPM | Max Power Savings (`2`) | Max Power Savings (`2`) | Saves idle power across NVMe, Wi-Fi, and GPU links |
@@ -65,7 +68,7 @@ Applied **only** to the dedicated `Monster Silent Battery` plan — the built-in
 | Wake Timers | Disabled (`0`) | — | Prevents unnecessary wake-ups |
 | Display / Sleep Timeout | 3 min / 10 min | — | Saves battery when idle |
 
-*Settings not supported by a given CPU/platform (e.g., Intel Graphics on AMD laptops) are skipped silently without error.*
+*Settings not supported by a given CPU/platform (e.g., Intel Graphics on AMD laptops) are skipped silently without error. Custom edits you make to `Monster Silent Battery` (such as screen/sleep timeouts) are preserved across toggles unless you reset them with `-ResetPlan`.*
 
 In addition, Silent Mode restricts **background Microsoft Store (UWP) apps** and disables **Windows transparency effects**. Returning to Performance Mode restores their exact previous values from `state.json`.
 
@@ -82,6 +85,9 @@ Run directly from PowerShell:
 # Preview actions without modifying any system settings
 .\MonsterSilentMode.ps1 -DryRun -TargetMode Silent
 .\MonsterSilentMode.ps1 -DryRun -TargetMode Performance
+
+# Reset the dedicated 'Monster Silent Battery' power plan back to recommended defaults
+.\MonsterSilentMode.ps1 -EnsurePlanOnly -ResetPlan
 ```
 
 ---

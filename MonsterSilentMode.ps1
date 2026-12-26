@@ -37,6 +37,9 @@ param(
     [switch]$Status,
     [switch]$DryRun,
     [switch]$EnsurePlanOnly,
+    [switch]$ResetPlan,
+    [switch]$Install,
+    [switch]$Uninstall,
     [ValidateSet('Toggle', 'Silent', 'Performance')]
     [string]$TargetMode = 'Toggle',
     [switch]$NoPause
@@ -62,7 +65,9 @@ $Script:Config = @{
     SubProcessor         = '54533251-82be-4824-96c1-47b60b740d00'
     GuidPerfBoostMode    = 'be337238-0d82-4146-a960-4f3749d470c7'
     GuidProcThrottleMax  = 'bc5038f7-23e0-4960-96da-33abaf5935ec'
+    GuidProcThrottleMax1 = 'bc5038f7-23e0-4960-96da-33abaf5935ed'
     GuidProcThrottleMin  = '893dee8e-2bef-41e0-89c6-b55d0929964c'
+    GuidProcThrottleMin1 = '893dee8e-2bef-41e0-89c6-b55d0929964d'
     GuidPerfEpp          = '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
     GuidPerfEpp1         = '36687f9e-e3a5-4dbf-b1dc-15eb381c6864'
     GuidSysCoolPol       = '94d3a615-a899-4ac5-ae2b-e4d8f634367f'
@@ -124,6 +129,10 @@ $Script:Config = @{
     MaxLogLines          = 160
 }
 
+$Script:SystemRoot      = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+$Script:ProgramFilesX86 = if (${env:ProgramFiles(x86)}) { ${env:ProgramFiles(x86)} } else { 'C:\Program Files (x86)' }
+$Script:ProgramFilesX64 = if ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\Program Files' }
+
 $Script:ScriptDir  = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $Script:ScriptPath = $PSCommandPath
 $Script:ScriptLeaf = Split-Path -Leaf $PSCommandPath
@@ -157,7 +166,35 @@ function Resolve-ShortcutIconLocation {
     if (Test-Path -LiteralPath $customIcon) {
         return "$customIcon,0"
     }
-    return 'C:\Windows\System32\powercpl.dll,0'
+    return (Join-Path $Script:SystemRoot 'System32\powercpl.dll') + ',0'
+}
+
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $prevEap = $ErrorActionPreference
+    try {
+        # Prevent PowerShell 5.1 from turning native stderr output into a terminating error
+        $ErrorActionPreference = 'Continue'
+        $raw  = @(& $FilePath @Arguments 2>&1)
+        $code = $LASTEXITCODE
+        $lines = @($raw | ForEach-Object { "$_" })
+        return [PSCustomObject]@{
+            ExitCode = $code
+            Lines    = $lines
+            Text     = ($lines -join [Environment]::NewLine)
+        }
+    } catch {
+        return [PSCustomObject]@{
+            ExitCode = -1
+            Lines    = @("$($_.Exception.Message)")
+            Text     = "$($_.Exception.Message)"
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
 }
 
 function Write-Log {
@@ -209,8 +246,13 @@ function Test-IsAdmin {
 
 function Invoke-SelfElevate {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($Script:ScriptPath)`"")
-    if ($EnsurePlanOnly) {
+    if ($Install) {
+        $argList += '-Install'
+    } elseif ($Uninstall) {
+        $argList += '-Uninstall'
+    } elseif ($EnsurePlanOnly) {
         $argList += '-EnsurePlanOnly'
+        if ($ResetPlan) { $argList += '-ResetPlan' }
     } elseif ($TargetMode -ne 'Toggle') {
         $argList += @('-TargetMode', $TargetMode)
     }
@@ -231,8 +273,81 @@ function Invoke-SelfElevate {
 }
 
 # ==============================================================================
-#  DYNAMIC GPU DISCOVERY AND SAFETY GUARDS (pnputil.exe)
+#  DYNAMIC GPU DISCOVERY AND SAFETY GUARDS (Language-Independent)
 # ==============================================================================
+function Convert-PnpDeviceToAdapter {
+    param([Parameter(Mandatory)]$Dev)
+    $instanceId = "$($Dev.InstanceId)".Trim()
+    if (-not $instanceId) { return $null }
+
+    $friendly = ''
+    if ($null -ne $Dev.PSObject.Properties['FriendlyName'] -and $Dev.FriendlyName) {
+        $friendly = "$($Dev.FriendlyName)".Trim()
+    }
+    $mfr = ''
+    if ($null -ne $Dev.PSObject.Properties['Manufacturer'] -and $Dev.Manufacturer) {
+        $mfr = "$($Dev.Manufacturer)".Trim()
+    }
+
+    $present = $true
+    if ($null -ne $Dev.PSObject.Properties['Present']) {
+        $present = [bool]$Dev.Present
+    }
+    $problem = ''
+    if ($null -ne $Dev.PSObject.Properties['Problem'] -and $null -ne $Dev.Problem) {
+        $problem = "$($Dev.Problem)"
+    }
+    $rawStatus = ''
+    if ($null -ne $Dev.PSObject.Properties['Status'] -and $null -ne $Dev.Status) {
+        $rawStatus = "$($Dev.Status)"
+    }
+
+    $status = if (-not $present -or $problem -eq 'CM_PROB_PHANTOM') {
+        'Disconnected'
+    } elseif ($problem -eq 'CM_PROB_DISABLED' -or $rawStatus -eq 'Error') {
+        if ($problem -eq 'CM_PROB_DISABLED') { 'Disabled' } else { 'Error' }
+    } elseif ($rawStatus -eq 'OK') {
+        'Started'
+    } else {
+        if ($rawStatus) { $rawStatus } else { 'Unknown' }
+    }
+
+    return [PSCustomObject]@{
+        InstanceId   = $instanceId
+        Description  = $friendly
+        Manufacturer = $mfr
+        Status       = $status
+    }
+}
+
+function Parse-PnpXmlDevices {
+    param([string]$XmlText)
+    $devices = @()
+    if (-not $XmlText) { return $devices }
+    try {
+        [xml]$doc = $XmlText
+        $nodes = @($doc.SelectNodes('//Device'))
+        foreach ($n in $nodes) {
+            $id = "$($n.GetAttribute('InstanceId'))".Trim()
+            if (-not $id) { continue }
+            $rawStatus = "$($n.Status)".Trim()
+            $normStatus = switch -Regex ($rawStatus) {
+                '^(Started|OK)$'        { 'Started'; break }
+                '^Disconnected$'        { 'Disconnected'; break }
+                '^Disabled$'            { 'Disabled'; break }
+                default                 { if ($rawStatus) { $rawStatus } else { 'Unknown' } }
+            }
+            $devices += [PSCustomObject]@{
+                InstanceId   = $id
+                Description  = "$($n.DeviceDescription)".Trim()
+                Manufacturer = "$($n.ManufacturerName)".Trim()
+                Status       = $normStatus
+            }
+        }
+    } catch { }
+    return $devices
+}
+
 function Parse-PnpDeviceBlocks {
     param([string[]]$Lines)
     $devices = @()
@@ -264,22 +379,56 @@ function Parse-PnpDeviceBlocks {
 function Get-LaptopGpuAdapters {
     $byId = @{}
 
-    foreach ($pnpArgs in @(
-        @('/enum-devices', '/class', 'Display'),
-        @('/enum-devices', '/class', 'Display', '/disconnected')
-    )) {
-        try {
-            $out = & pnputil.exe @pnpArgs 2>&1
-            if ($LASTEXITCODE -eq 0 -and $null -ne $out) {
-                $parsed = Parse-PnpDeviceBlocks -Lines ($out | ForEach-Object { "$_" })
-                foreach ($dev in $parsed) {
+    # Method 1: Language-independent Get-PnpDevice (CIM)
+    try {
+        if (Get-Command -Name 'Get-PnpDevice' -ErrorAction SilentlyContinue) {
+            $pnpDevs = @(Get-PnpDevice -Class Display -ErrorAction Stop)
+            foreach ($pd in $pnpDevs) {
+                $conv = Convert-PnpDeviceToAdapter -Dev $pd
+                if ($null -ne $conv) {
+                    $key = $conv.InstanceId.ToUpperInvariant()
+                    if (-not $byId.ContainsKey($key)) {
+                        $byId[$key] = $conv
+                    }
+                }
+            }
+        }
+    } catch { }
+
+    # Method 2: pnputil XML output (locale-neutral structure)
+    if ($byId.Count -eq 0) {
+        foreach ($pnpArgs in @(
+            @('/enum-devices', '/class', 'Display', '/format', 'xml'),
+            @('/enum-devices', '/class', 'Display', '/disconnected', '/format', 'xml')
+        )) {
+            $res = Invoke-NativeCommand -FilePath 'pnputil.exe' -Arguments $pnpArgs
+            if ($res.ExitCode -eq 0 -and $res.Text) {
+                foreach ($dev in @(Parse-PnpXmlDevices -XmlText $res.Text)) {
                     $key = $dev.InstanceId.ToUpperInvariant()
                     if (-not $byId.ContainsKey($key)) {
                         $byId[$key] = $dev
                     }
                 }
             }
-        } catch { }
+        }
+    }
+
+    # Method 3: Legacy English text parser fallback
+    if ($byId.Count -eq 0) {
+        foreach ($pnpArgs in @(
+            @('/enum-devices', '/class', 'Display'),
+            @('/enum-devices', '/class', 'Display', '/disconnected')
+        )) {
+            $res = Invoke-NativeCommand -FilePath 'pnputil.exe' -Arguments $pnpArgs
+            if ($res.ExitCode -eq 0 -and $res.Lines.Count -gt 0) {
+                foreach ($dev in @(Parse-PnpDeviceBlocks -Lines $res.Lines)) {
+                    $key = $dev.InstanceId.ToUpperInvariant()
+                    if (-not $byId.ContainsKey($key)) {
+                        $byId[$key] = $dev
+                    }
+                }
+            }
+        }
     }
 
     $all = @($byId.Values)
@@ -300,12 +449,27 @@ function Get-LaptopGpuAdapters {
         }
     }
 
-    # Integrated GPU (Intel preferred; AMD iGPU supported alongside NVIDIA dGPU)
+    # Priority 3: Dual-AMD systems (AMD Ryzen iGPU + AMD Radeon discrete GPU)
+    if ($null -eq $dgpu) {
+        $amdDevs = @($all | Where-Object { $_.InstanceId -match '^PCI\\VEN_1002' })
+        if ($amdDevs.Count -ge 2) {
+            $dgpu = $amdDevs | Where-Object {
+                $_.Description -match '\b(RX|Radeon\s+Pro|Radeon\s+R[79])\b'
+            } | Select-Object -First 1
+            if ($null -eq $dgpu) {
+                $dgpu = $amdDevs | Where-Object {
+                    $_.Description -notmatch 'Radeon(\(TM\))?\s+Graphics$|Vega|\b[678]\d0M\b'
+                } | Select-Object -First 1
+            }
+        }
+    }
+
+    # Integrated GPU (Intel preferred; AMD iGPU supported alongside NVIDIA or AMD dGPU)
     if ($null -ne $dgpu) {
         $igpu = $all | Where-Object {
             $_.InstanceId -ne $dgpu.InstanceId -and (
                 $_.InstanceId -match '^PCI\\VEN_8086' -or
-                ($dgpu.InstanceId -match '^PCI\\VEN_10DE' -and $_.InstanceId -match '^PCI\\VEN_1002')
+                (($dgpu.InstanceId -match '^PCI\\VEN_(10DE|1002)') -and $_.InstanceId -match '^PCI\\VEN_1002')
             )
         } | Select-Object -First 1
     } else {
@@ -323,19 +487,44 @@ function Get-LaptopGpuAdapters {
 
 function Get-PnpDeviceById {
     param([Parameter(Mandatory)][string]$InstanceId)
+
+    # Method 1: Language-independent Get-PnpDevice
+    try {
+        if (Get-Command -Name 'Get-PnpDevice' -ErrorAction SilentlyContinue) {
+            $pd = Get-PnpDevice -InstanceId $InstanceId -ErrorAction Stop | Select-Object -First 1
+            if ($null -ne $pd) {
+                $conv = Convert-PnpDeviceToAdapter -Dev $pd
+                if ($null -ne $conv) { return $conv }
+            }
+        }
+    } catch { }
+
+    # Method 2: pnputil XML output
+    foreach ($pnpArgs in @(
+        @('/enum-devices', '/instanceid', $InstanceId, '/format', 'xml'),
+        @('/enum-devices', '/instanceid', $InstanceId, '/disconnected', '/format', 'xml')
+    )) {
+        $res = Invoke-NativeCommand -FilePath 'pnputil.exe' -Arguments $pnpArgs
+        if ($res.ExitCode -eq 0 -and $res.Text) {
+            $parsed = @(Parse-PnpXmlDevices -XmlText $res.Text)
+            if ($parsed.Count -gt 0) {
+                return $parsed[0]
+            }
+        }
+    }
+
+    # Method 3: Legacy text parser fallback
     foreach ($pnpArgs in @(
         @('/enum-devices', '/instanceid', $InstanceId),
         @('/enum-devices', '/instanceid', $InstanceId, '/disconnected')
     )) {
-        try {
-            $out = & pnputil.exe @pnpArgs 2>&1
-            if ($LASTEXITCODE -eq 0 -and $null -ne $out) {
-                $parsed = @(Parse-PnpDeviceBlocks -Lines ($out | ForEach-Object { "$_" }))
-                if ($parsed.Count -gt 0) {
-                    return $parsed[0]
-                }
+        $res = Invoke-NativeCommand -FilePath 'pnputil.exe' -Arguments $pnpArgs
+        if ($res.ExitCode -eq 0 -and $res.Lines.Count -gt 0) {
+            $parsed = @(Parse-PnpDeviceBlocks -Lines $res.Lines)
+            if ($parsed.Count -gt 0) {
+                return $parsed[0]
             }
-        } catch { }
+        }
     }
     return $null
 }
@@ -363,7 +552,7 @@ function Repair-DeviceManagerDisabledGpu {
             Write-Step 'INFO' "[DRY-RUN] $($live.Description) is disabled in Device Manager and will be re-enabled first."
             return
         }
-        & pnputil.exe /enable-device $live.InstanceId 2>&1 | Out-Null
+        [void](Invoke-NativeCommand -FilePath 'pnputil.exe' -Arguments @('/enable-device', $live.InstanceId))
         Start-Sleep -Milliseconds 1500
     }
 }
@@ -390,8 +579,8 @@ function Set-DgpuViaPnpUtil {
             Write-Step 'INFO' "[DRY-RUN] $($dgpu.Description) will be disabled via Windows (active iGPU verified)."
             return $true
         }
-        & pnputil.exe /disable-device $dgpu.InstanceId 2>&1 | Out-Null
-        $code = $LASTEXITCODE
+        $res = Invoke-NativeCommand -FilePath 'pnputil.exe' -Arguments @('/disable-device', $dgpu.InstanceId)
+        $code = $res.ExitCode
         Start-Sleep -Milliseconds 1200
         $after = Get-PnpDeviceById -InstanceId $dgpu.InstanceId
         if ($null -ne $after -and $after.Status -in @('Disabled', 'Disconnected')) {
@@ -417,8 +606,8 @@ function Set-DgpuViaPnpUtil {
             Write-Step 'INFO' "[DRY-RUN] $($dgpu.Description) will be re-enabled via Windows."
             return $true
         }
-        & pnputil.exe /enable-device $dgpu.InstanceId 2>&1 | Out-Null
-        $code = $LASTEXITCODE
+        $res = Invoke-NativeCommand -FilePath 'pnputil.exe' -Arguments @('/enable-device', $dgpu.InstanceId)
+        $code = $res.ExitCode
         Start-Sleep -Milliseconds 1500
         $after = Get-PnpDeviceById -InstanceId $dgpu.InstanceId
         if ($null -ne $after -and $after.Status -eq 'Started') {
@@ -439,8 +628,8 @@ function Set-DgpuViaPnpUtil {
 # ==============================================================================
 function Resolve-InsydeDchuDllPath {
     foreach ($p in @(
-        'C:\Program Files (x86)\ControlCenter\InsydeDCHU.dll',
-        'C:\Program Files\ControlCenter\InsydeDCHU.dll'
+        (Join-Path $Script:ProgramFilesX86 'ControlCenter\InsydeDCHU.dll'),
+        (Join-Path $Script:ProgramFilesX64 'ControlCenter\InsydeDCHU.dll')
     )) {
         if (Test-Path -LiteralPath $p) { return $p }
     }
@@ -475,6 +664,9 @@ function Resolve-Cc30WkPath {
 
     try {
         $pkg = Get-AppxPackage -Name $Script:Config.FnKeyAppxName -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $pkg) {
+            $pkg = Get-AppxPackage -AllUsers -Name $Script:Config.FnKeyAppxName -ErrorAction SilentlyContinue | Select-Object -First 1
+        }
         if ($null -ne $pkg -and $pkg.InstallLocation) {
             $cand = Join-Path $pkg.InstallLocation 'FnKey\cc30wk.exe'
             if (Test-Path -LiteralPath $cand) { return $cand }
@@ -482,7 +674,8 @@ function Resolve-Cc30WkPath {
     } catch { }
 
     try {
-        $dirs = @(Get-ChildItem -LiteralPath 'C:\Program Files\WindowsApps' -Filter "$($Script:Config.FnKeyAppxName)_*" -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+        $winApps = Join-Path $Script:ProgramFilesX64 'WindowsApps'
+        $dirs = @(Get-ChildItem -LiteralPath $winApps -Filter "$($Script:Config.FnKeyAppxName)_*" -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
         foreach ($d in $dirs) {
             $cand = Join-Path $d.FullName 'FnKey\cc30wk.exe'
             if (Test-Path -LiteralPath $cand) { return $cand }
@@ -663,6 +856,12 @@ namespace MonsterSilent.PopupHelper {
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
         public static bool ConfirmQuietGpuPopup(int[] fnKeyPids) {
             if (fnKeyPids == null || fnKeyPids.Length == 0) return false;
             HashSet<uint> pidSet = new HashSet<uint>();
@@ -712,6 +911,7 @@ namespace MonsterSilent.PopupHelper {
 
                 // Strictly match the FnKey dialog with exactly 2 radio buttons and at least 2 push buttons
                 if (radios.Count == 2 && buttons.Count >= 2) {
+                    SetForegroundWindow(top);
                     // Top radio button = "Disable NVIDIA GPU" (language-independent)
                     CtrlInfo topRadio = radios[0].Top <= radios[1].Top ? radios[0] : radios[1];
                     if (SendMessage(topRadio.Handle, BM_GETCHECK, IntPtr.Zero, IntPtr.Zero) == IntPtr.Zero) {
@@ -724,7 +924,7 @@ namespace MonsterSilent.PopupHelper {
                             okButton = buttons[i];
                         }
                     }
-                    SendMessage(okButton.Handle, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
+                    PostMessage(okButton.Handle, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
                     return true;
                 }
             }
@@ -832,6 +1032,29 @@ function Set-ControlCenterSilentGpuOff {
         [Parameter(Mandatory)]$StateObj
     )
 
+    # Handle iGPU-only laptops (e.g., Monster Huma) cleanly before dGPU safety checks
+    if ($null -eq $Gpus.Dgpu) {
+        if ($CcInfo.Tier -eq 3) {
+            Write-Step 'SKIP' 'No discrete GPU detected; applying power plan and Windows battery optimizations only.'
+            return $true
+        }
+        if ($DryRun) {
+            Write-Step 'INFO' "[DRY-RUN] No discrete GPU detected; Control Center will switch to 'Quiet Mode'."
+            return $true
+        }
+        if (-not (Ensure-ControlCenterBackendReady -CcInfo $CcInfo)) {
+            return $false
+        }
+        Close-ControlCenterGuiIfOpen
+        $sentQuietNoGpu = Send-ControlCenterEvent -LogName $Script:Config.OutLogName -Source $Script:Config.OutLogSource -Message 'clevocc30^101^0'
+        if ($sentQuietNoGpu) {
+            Write-Step 'OK' "Control Center switched to 'Quiet Mode' (no discrete GPU present)."
+            return $true
+        }
+        Write-Step 'WARN' 'Failed to send Control Center Quiet Mode command.'
+        return $false
+    }
+
     if (-not (Test-SafeToDisableDgpu -Gpus $Gpus)) {
         return $false
     }
@@ -855,6 +1078,15 @@ function Set-ControlCenterSilentGpuOff {
 
     if (-not (Ensure-ControlCenterBackendReady -CcInfo $CcInfo)) {
         return $false
+    }
+
+    # Re-check cc30wk.exe after FnKey starts (upgrades Tier 2 -> Tier 1 when FnKey was initially closed)
+    if ($CcInfo.Tier -eq 2 -and -not $CcInfo.Cc30Wk) {
+        $lateCc30 = Resolve-Cc30WkPath
+        if ($lateCc30 -and $CcInfo.HasInLog) {
+            $CcInfo.Cc30Wk = $lateCc30
+            $CcInfo.Tier   = 1
+        }
     }
 
     Repair-DeviceManagerDisabledGpu -Dgpu $Gpus.Dgpu
@@ -894,6 +1126,7 @@ function Set-ControlCenterSilentGpuOff {
 
     # 1. Temporarily set 0x0105 (Quite_NVPowerOff_Disable) = 1 so FnKey skips the popup dialog
     $suppressedPopup = $false
+    $modeCommandSent = $false
     $popupConfirmed  = $false
     try {
         if (-not $alreadyQuiet) {
@@ -904,6 +1137,7 @@ function Set-ControlCenterSilentGpuOff {
                 Write-Step 'ERROR' 'Failed to send Control Center Quiet Mode command (OutLog).'
                 return $false
             }
+            $modeCommandSent = $true
 
             # Safety net: auto-confirm if a different FnKey build still displays the dialog
             for ($p = 0; $p -lt 10; $p++) {
@@ -916,9 +1150,10 @@ function Set-ControlCenterSilentGpuOff {
             }
         }
     } finally {
-        # Always restore 0x0105 back to 0 so Control Center UI keeps GPU-off enabled
+        # Restore 0x0105: 0 after switching to Quiet mode, or original value if command failed
         if ($suppressedPopup) {
-            [void](Set-ControlCenterAppSettingByte -CcInfo $CcInfo -Page 1 -Offset 5 -Value 0)
+            $restoreVal = if ($modeCommandSent) { [byte]0 } else { [byte]$origNvOffDis }
+            [void](Set-ControlCenterAppSettingByte -CcInfo $CcInfo -Page 1 -Offset 5 -Value $restoreVal)
         }
     }
 
@@ -992,6 +1227,15 @@ function Set-ControlCenterPerformanceGpuOn {
 
     if (-not (Ensure-ControlCenterBackendReady -CcInfo $CcInfo)) {
         return $false
+    }
+
+    # Re-check cc30wk.exe after FnKey starts (upgrades Tier 2 -> Tier 1 when FnKey was initially closed)
+    if ($CcInfo.Tier -eq 2 -and -not $CcInfo.Cc30Wk) {
+        $lateCc30 = Resolve-Cc30WkPath
+        if ($lateCc30 -and $CcInfo.HasInLog) {
+            $CcInfo.Cc30Wk = $lateCc30
+            $CcInfo.Tier   = 1
+        }
     }
 
     Close-ControlCenterGuiIfOpen
@@ -1092,8 +1336,8 @@ function Set-ControlCenterPerformanceGpuOn {
 #  Strictly separate from Windows' built-in Balanced plan!
 # ==============================================================================
 function Get-ActivePowerPlanGuid {
-    $out = (& powercfg.exe /getactivescheme 2>&1) | Out-String
-    if ($out -match '([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') {
+    $res = Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/getactivescheme')
+    if ($res.Text -match '([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') {
         return $Matches[1].ToLowerInvariant()
     }
     return $null
@@ -1101,9 +1345,9 @@ function Get-ActivePowerPlanGuid {
 
 function Find-PowerPlanGuidByName {
     param([Parameter(Mandatory)][string]$PlanName)
-    $list = (& powercfg.exe /list 2>&1) | Out-String
+    $res = Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/list')
     $escaped = [regex]::Escape($PlanName)
-    if ($list -match "([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\s+\($escaped\)") {
+    if ($res.Text -match "([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\s+\($escaped\)") {
         return $Matches[1].ToLowerInvariant()
     }
     return $null
@@ -1111,8 +1355,8 @@ function Find-PowerPlanGuidByName {
 
 function Test-PowerPlanExists {
     param([Parameter(Mandatory)][string]$PlanGuid)
-    $list = (& powercfg.exe /list 2>&1) | Out-String
-    return ($list -match [regex]::Escape($PlanGuid))
+    $res = Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/list')
+    return ($res.Text -match [regex]::Escape($PlanGuid))
 }
 
 function Set-PowerPlanSettingSilent {
@@ -1123,13 +1367,26 @@ function Set-PowerPlanSettingSilent {
         [int]$DcValue = -1,
         [int]$AcValue = -1
     )
-    if ($DryRun) { return }
+    if ($DryRun) { return $true }
+    $ok = $true
     if ($DcValue -ge 0) {
-        try { & powercfg.exe /setdcvalueindex $PlanGuid $SubgroupGuid $SettingGuid $DcValue 2>&1 | Out-Null } catch { }
+        $res = Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/setdcvalueindex', $PlanGuid, $SubgroupGuid, $SettingGuid, "$DcValue")
+        if ($res.ExitCode -ne 0) { $ok = $false }
     }
     if ($AcValue -ge 0) {
-        try { & powercfg.exe /setacvalueindex $PlanGuid $SubgroupGuid $SettingGuid $AcValue 2>&1 | Out-Null } catch { }
+        $res = Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/setacvalueindex', $PlanGuid, $SubgroupGuid, $SettingGuid, "$AcValue")
+        if ($res.ExitCode -ne 0) { $ok = $false }
     }
+    return $ok
+}
+
+function Restore-SilentPlanEppGuard {
+    param([Parameter(Mandatory)][string]$PlanGuid)
+    if ($DryRun) { return }
+    if ($PlanGuid.ToLowerInvariant() -eq $Script:Config.BalancedBaseGuid) { return }
+    $c = $Script:Config
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor -SettingGuid $c.GuidPerfEpp  -DcValue 90 -AcValue 75)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor -SettingGuid $c.GuidPerfEpp1 -DcValue 90 -AcValue 75)
 }
 
 function Apply-OptimizedBatteryPlanSettings {
@@ -1142,39 +1399,46 @@ function Apply-OptimizedBatteryPlanSettings {
 
     $c = $Script:Config
 
-    # Processor (common Intel & AMD settings; unsupported ones are silently skipped)
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidPerfBoostMode   -DcValue 0   -AcValue 3
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidProcThrottleMax -DcValue 60  -AcValue 75
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidProcThrottleMin -DcValue 5   -AcValue 5
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidPerfEpp         -DcValue 90  -AcValue 75
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidPerfEpp1        -DcValue 90  -AcValue 75
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidSysCoolPol      -DcValue 0   -AcValue 0
+    # Processor (common Intel hybrid P/E-core & AMD settings; unsupported ones are silently skipped)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidPerfBoostMode    -DcValue 0   -AcValue 3)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidProcThrottleMax  -DcValue 60  -AcValue 75)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidProcThrottleMax1 -DcValue 60  -AcValue 75)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidProcThrottleMin  -DcValue 5   -AcValue 5)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidProcThrottleMin1 -DcValue 5   -AcValue 5)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidPerfEpp          -DcValue 90  -AcValue 75)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidPerfEpp1         -DcValue 90  -AcValue 75)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubProcessor     -SettingGuid $c.GuidSysCoolPol       -DcValue 0   -AcValue 0)
 
     # PCIe ASPM, Wi-Fi, USB, Intel Graphics
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubPciExpress    -SettingGuid $c.GuidAspm            -DcValue 2   -AcValue 2
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubWireless      -SettingGuid $c.GuidWirelessPower   -DcValue 3
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubUsb           -SettingGuid $c.GuidUsbSuspend      -DcValue 1
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubIntelGraphics -SettingGuid $c.GuidIntelGfxPlan    -DcValue 0
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubPciExpress    -SettingGuid $c.GuidAspm             -DcValue 2   -AcValue 2)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubWireless      -SettingGuid $c.GuidWirelessPower    -DcValue 3)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubUsb           -SettingGuid $c.GuidUsbSuspend       -DcValue 1)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubIntelGraphics -SettingGuid $c.GuidIntelGfxPlan     -DcValue 0)
 
     # Windows Energy Saver (100% Aggressive on battery)
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubEnergySaver   -SettingGuid $c.GuidEsThreshold     -DcValue 100
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubEnergySaver   -SettingGuid $c.GuidEsPolicy        -DcValue 1
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubEnergySaver   -SettingGuid $c.GuidEsThreshold      -DcValue 100)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubEnergySaver   -SettingGuid $c.GuidEsPolicy         -DcValue 1)
 
     # Desktop background, Multimedia, Sleep, and Display idle timeouts
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubDesktopBg     -SettingGuid $c.GuidSlideshow       -DcValue 1
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubMultimedia    -SettingGuid $c.GuidVideoPlayback   -DcValue 2
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubSleep         -SettingGuid $c.GuidWakeTimers      -DcValue 0
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubSleep         -SettingGuid $c.GuidSleepIdle       -DcValue 600
-    Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubDisplay       -SettingGuid $c.GuidDisplayIdle     -DcValue 180
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubDesktopBg     -SettingGuid $c.GuidSlideshow        -DcValue 1)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubMultimedia    -SettingGuid $c.GuidVideoPlayback    -DcValue 2)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubSleep         -SettingGuid $c.GuidWakeTimers       -DcValue 0)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubSleep         -SettingGuid $c.GuidSleepIdle        -DcValue 600)
+    [void](Set-PowerPlanSettingSilent -PlanGuid $PlanGuid -SubgroupGuid $c.SubDisplay       -SettingGuid $c.GuidDisplayIdle      -DcValue 180)
 }
 
 function Ensure-OptimizedBatteryPowerPlan {
+    param([switch]$ForceReset)
     $planName = $Script:Config.CustomPlanName
     $existingGuid = Find-PowerPlanGuidByName -PlanName $planName
 
     if ($DryRun) {
         if ($existingGuid) {
-            Write-Step 'INFO' "[DRY-RUN] Existing separate '$planName' plan ($existingGuid) will be updated (Balanced untouched)."
+            if ($ForceReset) {
+                Write-Step 'INFO' "[DRY-RUN] Existing separate '$planName' plan ($existingGuid) will be reset to recommended defaults (Balanced untouched)."
+            } else {
+                Write-Step 'INFO' "[DRY-RUN] Existing separate '$planName' plan ($existingGuid) will be used (user customizations preserved; Balanced untouched)."
+            }
             return $existingGuid
         } else {
             Write-Step 'INFO' "[DRY-RUN] Dedicated '$planName' plan will be created from Balanced (Balanced remains untouched)."
@@ -1183,19 +1447,27 @@ function Ensure-OptimizedBatteryPowerPlan {
     }
 
     $planGuid = $existingGuid
+    $createdNew = $false
     if (-not $planGuid) {
-        $dupOut = (& powercfg.exe /duplicatescheme $Script:Config.BalancedBaseGuid 2>&1) | Out-String
-        if ($LASTEXITCODE -ne 0 -or $dupOut -notmatch '([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') {
+        $dupRes = Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/duplicatescheme', $Script:Config.BalancedBaseGuid)
+        if ($dupRes.ExitCode -ne 0 -or $dupRes.Text -notmatch '([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') {
             Write-Step 'ERROR' "Failed to create dedicated '$planName' power plan."
             return $null
         }
         $planGuid = $Matches[1].ToLowerInvariant()
-        & powercfg.exe /changename $planGuid $planName $Script:Config.CustomPlanDesc 2>&1 | Out-Null
+        [void](Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/changename', $planGuid, $planName, $Script:Config.CustomPlanDesc))
         Write-Step 'OK' "Created dedicated '$planName' power plan (Balanced left untouched)."
+        $createdNew = $true
     }
 
-    Apply-OptimizedBatteryPlanSettings -PlanGuid $planGuid
-    Write-Step 'OK' "Applied optimized silent & battery settings to '$planName'."
+    if ($createdNew -or $ForceReset) {
+        Apply-OptimizedBatteryPlanSettings -PlanGuid $planGuid
+        Write-Step 'OK' "Applied optimized silent & battery settings to '$planName'."
+    } else {
+        # Preserve user's custom timeouts/settings; only ensure Control Center hasn't reset EPP
+        Restore-SilentPlanEppGuard -PlanGuid $planGuid
+        Write-Step 'SKIP' "Using existing '$planName' plan (custom edits preserved; use -ResetPlan to restore defaults)."
+    }
     return $planGuid
 }
 
@@ -1218,8 +1490,8 @@ function Set-ActivePowerPlan {
         Write-Step 'INFO' "[DRY-RUN] Power plan will switch to '$PlanLabel'."
         return $true
     }
-    & powercfg.exe /setactive $PlanGuid 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) {
+    $res = Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/setactive', $PlanGuid)
+    if ($res.ExitCode -eq 0) {
         if ($ForceApply -and $current -eq $PlanGuid.ToLowerInvariant()) {
             Write-Step 'OK' "Refreshed active power plan '$PlanLabel'."
         } else {
@@ -1227,7 +1499,7 @@ function Set-ActivePowerPlan {
         }
         return $true
     }
-    Write-Step 'ERROR' "Failed to switch power plan to '$PlanLabel' (Exit code: $LASTEXITCODE)."
+    Write-Step 'ERROR' "Failed to switch power plan to '$PlanLabel' (Exit code: $($res.ExitCode))."
     return $false
 }
 
@@ -1528,7 +1800,7 @@ function Find-OurDesktopShortcutPath {
     $wsh = $null
     try {
         $wsh = New-Object -ComObject WScript.Shell
-        foreach ($known in @('Silent.lnk', 'Performance.lnk')) {
+        foreach ($known in @('Silent.lnk', 'Performance.lnk', 'Monster Silent.lnk', 'Monster Performance.lnk')) {
             $cand = Join-Path $desktop $known
             if (Test-IsOurShortcut -ShortcutPath $cand -WshShell $wsh) { return $cand }
         }
@@ -1562,24 +1834,34 @@ function Update-DesktopShortcutName {
         return
     }
 
-    $targetPath = Join-Path $desktop "$ActiveLabel.lnk"
+    $targetName = "$ActiveLabel.lnk"
+    $targetPath = Join-Path $desktop $targetName
     $wsh = $null
     try {
         $wsh = New-Object -ComObject WScript.Shell
 
+        # If another unrelated app owns Silent.lnk / Performance.lnk, use 'Monster <Label>.lnk'
+        if ((Test-Path -LiteralPath $targetPath) -and -not (Test-IsOurShortcut -ShortcutPath $targetPath -WshShell $wsh)) {
+            $targetName = "Monster $ActiveLabel.lnk"
+            $targetPath = Join-Path $desktop $targetName
+            if ((Test-Path -LiteralPath $targetPath) -and -not (Test-IsOurShortcut -ShortcutPath $targetPath -WshShell $wsh)) {
+                Write-Step 'WARN' "Another unrelated '$ActiveLabel.lnk' and 'Monster $ActiveLabel.lnk' exist on the Desktop; skipping rename."
+                return
+            }
+        }
+
         if (Test-IsOurShortcut -ShortcutPath $targetPath -WshShell $wsh) {
-            foreach ($oldName in @('Silent.lnk', 'Performance.lnk')) {
+            foreach ($oldName in @('Silent.lnk', 'Performance.lnk', 'Monster Silent.lnk', 'Monster Performance.lnk')) {
                 $cand = Join-Path $desktop $oldName
                 if (-not [string]::Equals($cand, $targetPath, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-IsOurShortcut -ShortcutPath $cand -WshShell $wsh)) {
                     Remove-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue
+                    try {
+                        Initialize-ShellNotifyType
+                        [MonsterSilent.ShellHelper.NativeMethods]::SHChangeNotify(0x00000004, 0x3005, $cand, $null)
+                    } catch { }
                 }
             }
-            Write-Step 'SKIP' "Desktop shortcut is already named '$ActiveLabel'."
-            return
-        }
-
-        if (Test-Path -LiteralPath $targetPath) {
-            Write-Step 'WARN' "Another unrelated '$ActiveLabel.lnk' already exists on the Desktop; skipping rename."
+            Write-Step 'SKIP' "Desktop shortcut is already named '$([System.IO.Path]::GetFileNameWithoutExtension($targetName))'."
             return
         }
 
@@ -1598,15 +1880,17 @@ function Update-DesktopShortcutName {
             if ($moved) {
                 try {
                     Initialize-ShellNotifyType
-                    [MonsterSilent.ShellHelper.NativeMethods]::SHChangeNotify(0x00000001, 0x2005, $existingPath, $targetPath)
+                    # 0x3005 = SHCNF_PATHW | SHCNF_FLUSH | SHCNF_FLUSHNOWAIT
+                    [MonsterSilent.ShellHelper.NativeMethods]::SHChangeNotify(0x00000001, 0x3005, $existingPath, $targetPath)
                 } catch { }
-                Write-Step 'OK' "Desktop shortcut renamed to '$ActiveLabel'."
+                Write-Step 'OK' "Desktop shortcut renamed to '$([System.IO.Path]::GetFileNameWithoutExtension($targetName))'."
             } else {
-                Write-Step 'WARN' "Failed to rename Desktop shortcut to '$ActiveLabel'."
+                Write-Step 'WARN' "Failed to rename Desktop shortcut to '$([System.IO.Path]::GetFileNameWithoutExtension($targetName))'."
             }
         } else {
+            $psExePath = Join-Path $Script:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
             $sc = $wsh.CreateShortcut($targetPath)
-            $sc.TargetPath       = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+            $sc.TargetPath       = $psExePath
             $sc.Arguments        = "-NoProfile -ExecutionPolicy Bypass -File `"$($Script:ScriptPath)`""
             $sc.WorkingDirectory = $Script:ScriptDir
             $sc.IconLocation     = Resolve-ShortcutIconLocation
@@ -1617,9 +1901,9 @@ function Update-DesktopShortcutName {
             [System.IO.File]::WriteAllBytes($targetPath, $b)
             try {
                 Initialize-ShellNotifyType
-                [MonsterSilent.ShellHelper.NativeMethods]::SHChangeNotify(0x00000002, 0x2005, $targetPath, $null)
+                [MonsterSilent.ShellHelper.NativeMethods]::SHChangeNotify(0x00000002, 0x3005, $targetPath, $null)
             } catch { }
-            Write-Step 'OK' "Created Desktop shortcut named '$ActiveLabel'."
+            Write-Step 'OK' "Created Desktop shortcut named '$([System.IO.Path]::GetFileNameWithoutExtension($targetName))'."
         }
     } catch {
         Write-Step 'WARN' "Could not update Desktop shortcut name: $($_.Exception.Message)"
@@ -1702,9 +1986,8 @@ function Enable-SilentMode {
 
     $gpus   = Get-LaptopGpuAdapters
     $ccInfo = Get-ControlCenterInfo
-    $disp   = Get-DisplayRefreshInfo
 
-    # 1. Capture current settings if not already saved
+    # 1. Capture current settings if not already saved (PrevHz is captured right before changing Hz)
     $existingState = Read-SavedState
     if ($null -eq $existingState -or (Get-ObjProp $existingState 'Mode' '') -ne 'SILENT') {
         $activePlan = Get-ActivePowerPlanGuid
@@ -1712,7 +1995,6 @@ function Enable-SilentMode {
         $prevPlan   = if ($activePlan -and $activePlan -ne $customGuid) { $activePlan } else { $Script:Config.BalancedBaseGuid }
         $prevBg     = Get-RegistryValueState -Path $Script:Config.BgAppsRegPath -Name $Script:Config.BgAppsValueName
         $prevTrans  = Get-RegistryValueState -Path $Script:Config.ThemeRegPath -Name $Script:Config.TransparencyName
-        $prevHz     = if ($null -ne $disp) { [int]$disp.CurrentHz } else { $null }
 
         $stateObj = [ordered]@{
             Mode                  = 'SILENT'
@@ -1720,7 +2002,7 @@ function Enable-SilentMode {
             PrevPowerPlanGuid     = $prevPlan
             PrevBgApps            = @{ Existed = $prevBg.Existed; Value = $prevBg.Value }
             PrevTrans             = @{ Existed = $prevTrans.Existed; Value = $prevTrans.Value }
-            PrevHz                = $prevHz
+            PrevHz                = $null
             ChangedHz             = $false
             PrevQuiteNvOffDisable = $null
         }
@@ -1740,19 +2022,25 @@ function Enable-SilentMode {
         }
     }
 
-    # 2. Switch Control Center to Quiet Mode and power off discrete GPU (popup suppressed)
-    $ccSilentOk = Set-ControlCenterSilentGpuOff -CcInfo $ccInfo -Gpus $gpus -StateObj $stateObj
-    Save-StateFile -StateObj $stateObj
-
-    # 3. Create / update the separate 'Monster Silent Battery' power plan and activate it
-    $planGuid = Ensure-OptimizedBatteryPowerPlan
+    # 2. Activate dedicated 'Monster Silent Battery' plan FIRST so Control Center never alters Balanced
+    $planGuid = Ensure-OptimizedBatteryPowerPlan -ForceReset:$ResetPlan
     if ($planGuid) {
         [void](Set-ActivePowerPlan -PlanGuid $planGuid -PlanLabel $Script:Config.CustomPlanName -ForceApply)
     } elseif ($DryRun) {
         Write-Step 'INFO' "[DRY-RUN] Power plan will switch to '$($Script:Config.CustomPlanName)'."
     }
 
-    # 4. Restrict background Store (UWP) apps
+    # 3. Switch Control Center to Quiet Mode and power off discrete GPU (popup suppressed)
+    $ccSilentOk = Set-ControlCenterSilentGpuOff -CcInfo $ccInfo -Gpus $gpus -StateObj $stateObj
+    Save-StateFile -StateObj $stateObj
+
+    # 4. Guard PERFEPP/PERFEPP1 on 'Monster Silent Battery' in case Control Center wrote to the active plan
+    if ($planGuid -and -not $DryRun) {
+        Restore-SilentPlanEppGuard -PlanGuid $planGuid
+        [void](Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/setactive', $planGuid))
+    }
+
+    # 5. Restrict background Store (UWP) apps
     if (Set-RegistryDwordValue -Path $Script:Config.BgAppsRegPath -Name $Script:Config.BgAppsValueName -Value 1) {
         if ($DryRun) {
             Write-Step 'INFO' '[DRY-RUN] Background Microsoft Store (UWP) apps will be restricted.'
@@ -1763,7 +2051,7 @@ function Enable-SilentMode {
         Write-Step 'WARN' 'Failed to update background apps setting.'
     }
 
-    # 5. Disable transparency effects
+    # 6. Disable transparency effects
     if (Set-RegistryDwordValue -Path $Script:Config.ThemeRegPath -Name $Script:Config.TransparencyName -Value 0) {
         if ($DryRun) {
             Write-Step 'INFO' '[DRY-RUN] Windows transparency effects will be disabled.'
@@ -1774,7 +2062,7 @@ function Enable-SilentMode {
         Write-Step 'WARN' 'Failed to update transparency setting.'
     }
 
-    # 6. Lower display refresh rate dynamically (60 Hz preferred, else lowest >= 48 Hz)
+    # 7. Lower display refresh rate AFTER GPU disconnect (reads the actual active laptop panel)
     $liveDisp = Get-DisplayRefreshInfo
     if ($null -ne $liveDisp) {
         $targetHz = Select-TargetBatteryRefreshRate -DisplayInfo $liveDisp
@@ -1786,6 +2074,9 @@ function Enable-SilentMode {
                     Initialize-DisplayNativeType
                     $res = [MonsterSilent.DisplayHelper.NativeMethods]::SetRefreshRateSafe($targetHz)
                     if ($res -eq 0) {
+                        if (-not $stateObj['ChangedHz']) {
+                            $stateObj['PrevHz'] = [int]$liveDisp.CurrentHz
+                        }
                         $stateObj['ChangedHz'] = $true
                         Save-StateFile -StateObj $stateObj
                         Write-Step 'OK' "Display refresh rate changed: $($liveDisp.CurrentHz) Hz -> $targetHz Hz."
@@ -1803,7 +2094,7 @@ function Enable-SilentMode {
         Write-Step 'SKIP' 'Display refresh rate unavailable (unchanged).'
     }
 
-    # 7. Rename Desktop shortcut to 'Silent'
+    # 8. Rename Desktop shortcut to 'Silent'
     if ($DryRun -or $ccSilentOk) {
         Update-DesktopShortcutName -ActiveLabel 'Silent'
     } else {
@@ -1814,7 +2105,13 @@ function Enable-SilentMode {
     }
 
     Write-Host ''
-    Write-Host '  Silent Mode is ready! Click again to restore Performance Mode and all previous settings.' -ForegroundColor Green
+    if ($Script:HasError) {
+        Write-Host '  Silent Mode finished with errors. Please review the messages above.' -ForegroundColor Red
+    } elseif ($Script:HasWarning) {
+        Write-Host '  Silent Mode finished with warnings. Please review the messages above.' -ForegroundColor Yellow
+    } else {
+        Write-Host '  Silent Mode is ready! Click again to restore Performance Mode and all previous settings.' -ForegroundColor Green
+    }
     Write-Host ''
 }
 
@@ -1829,10 +2126,7 @@ function Enable-PerformanceMode {
     $ccInfo = Get-ControlCenterInfo
     $saved  = Read-SavedState
 
-    # 1. Restore Control Center Performance Mode and power on discrete GPU
-    $ccPerfOk = Set-ControlCenterPerformanceGpuOn -CcInfo $ccInfo -Gpus $gpus -SavedState $saved
-
-    # 2. Switch back to previous power plan (or Balanced)
+    # 1. Switch back to previous power plan (or Balanced) FIRST so Control Center never overwrites 'Monster Silent Battery' EPP
     $customGuid = Find-PowerPlanGuidByName -PlanName $Script:Config.CustomPlanName
     $targetPlan = Get-ObjProp $saved 'PrevPowerPlanGuid' $null
     if (-not $targetPlan -or $targetPlan -eq $customGuid -or -not (Test-PowerPlanExists -PlanGuid $targetPlan)) {
@@ -1840,6 +2134,9 @@ function Enable-PerformanceMode {
     }
     $planLabel = if ($targetPlan -eq $Script:Config.BalancedBaseGuid) { 'Balanced' } else { "Previous plan ($targetPlan)" }
     [void](Set-ActivePowerPlan -PlanGuid $targetPlan -PlanLabel $planLabel)
+
+    # 2. Restore Control Center Performance Mode and power on discrete GPU
+    $ccPerfOk = Set-ControlCenterPerformanceGpuOn -CcInfo $ccInfo -Gpus $gpus -SavedState $saved
 
     # 3. Restore background Store (UWP) apps
     $prevBg = Get-ObjProp $saved 'PrevBgApps' $null
@@ -1873,7 +2170,7 @@ function Enable-PerformanceMode {
         Write-Step 'SKIP' 'No saved transparency setting (unchanged).'
     }
 
-    # 5. Restore display refresh rate if we changed it
+    # 5. Restore display refresh rate if we changed it and the active panel supports it
     $changedHz = [bool](Get-ObjProp $saved 'ChangedHz' $false)
     $prevHz    = Get-ObjProp $saved 'PrevHz' $null
     if ($changedHz -and $null -ne $prevHz) {
@@ -1886,6 +2183,8 @@ function Enable-PerformanceMode {
                 $curDisp = Get-DisplayRefreshInfo
                 if ($null -ne $curDisp -and $curDisp.CurrentHz -eq $hzVal) {
                     Write-Step 'SKIP' "Display refresh rate is already $hzVal Hz."
+                } elseif ($null -ne $curDisp -and -not ($curDisp.Rates -contains $hzVal)) {
+                    Write-Step 'SKIP' "Current display does not report $hzVal Hz (e.g., external monitor still waking); skipped."
                 } else {
                     $res = [MonsterSilent.DisplayHelper.NativeMethods]::SetRefreshRateSafe($hzVal)
                     if ($res -eq 0) {
@@ -1920,8 +2219,214 @@ function Enable-PerformanceMode {
     }
 
     Write-Host ''
-    Write-Host '  Performance Mode is active! Discrete GPU is on and all settings are restored.' -ForegroundColor Green
+    if ($Script:HasError) {
+        Write-Host '  Performance Mode restore finished with errors. Please review the messages above.' -ForegroundColor Red
+    } elseif ($Script:HasWarning) {
+        Write-Host '  Performance Mode restore finished with warnings. Please review the messages above.' -ForegroundColor Yellow
+    } else {
+        Write-Host '  Performance Mode is active! Discrete GPU is on and all settings are restored.' -ForegroundColor Green
+    }
     Write-Host ''
+}
+
+# ==============================================================================
+#  INSTALL & UNINSTALL ROUTINES (Invoked by Install.bat / Uninstall.bat)
+# ==============================================================================
+function Invoke-InstallRoutine {
+    try { $Host.UI.RawUI.WindowTitle = 'Monster Silent Mode - Setup' } catch { }
+
+    Write-Host ''
+    Write-Host '======================================================' -ForegroundColor Cyan
+    Write-Host '  MONSTER SILENT MODE - SETUP' -ForegroundColor Cyan
+    Write-Host '======================================================' -ForegroundColor Cyan
+    Write-Host ''
+
+    # 1. Create / update the dedicated power plan with recommended defaults (Balanced is never modified)
+    $created = Ensure-OptimizedBatteryPowerPlan -ForceReset
+    if ($null -eq $created) {
+        Write-Step 'WARN' 'There was an issue creating the dedicated power plan.'
+    }
+
+    # 2. Show detected system status
+    Show-CurrentStatus
+
+    # 3. Pick initial shortcut name based on live state
+    $gpus    = Get-LaptopGpuAdapters
+    $ccInfo  = Get-ControlCenterInfo
+    $ccState = Get-ControlCenterPage1State -CcInfo $ccInfo
+    $initialLabel = 'Performance'
+    if (($null -ne $ccState -and $ccState.PowerMode -in @($Script:Config.CcModeQuiet, $Script:Config.CcModeQuietPlus)) -or
+        ($null -ne $gpus.Dgpu -and $gpus.Dgpu.Status -in @('Disconnected', 'Disabled'))) {
+        $initialLabel = 'Silent'
+    }
+
+    # 4. Create Desktop shortcut with Run-As-Admin flag and custom logo icon
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    if (-not $desktop -or -not (Test-Path -LiteralPath $desktop)) {
+        Write-Step 'ERROR' 'Desktop folder unavailable; could not create shortcut.'
+    } else {
+        $psExePath = Join-Path $Script:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $targetLnk = Join-Path $desktop "$initialLabel.lnk"
+        $wsh = $null
+        try {
+            $wsh = New-Object -ComObject WScript.Shell
+
+            # Avoid overwriting an unrelated shortcut with the same name
+            if ((Test-Path -LiteralPath $targetLnk) -and -not (Test-IsOurShortcut -ShortcutPath $targetLnk -WshShell $wsh)) {
+                $targetLnk = Join-Path $desktop "Monster $initialLabel.lnk"
+            }
+
+            # Remove any older shortcut pointing to this script
+            foreach ($f in @(Get-ChildItem -LiteralPath $desktop -Filter '*.lnk' -File -ErrorAction SilentlyContinue)) {
+                if ((Test-IsOurShortcut -ShortcutPath $f.FullName -WshShell $wsh) -and
+                    -not [string]::Equals($f.FullName, $targetLnk, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+                    try {
+                        Initialize-ShellNotifyType
+                        [MonsterSilent.ShellHelper.NativeMethods]::SHChangeNotify(0x00000004, 0x3005, $f.FullName, $null)
+                    } catch { }
+                }
+            }
+
+            $sc = $wsh.CreateShortcut($targetLnk)
+            $sc.TargetPath       = $psExePath
+            $sc.Arguments        = "-NoProfile -ExecutionPolicy Bypass -File `"$($Script:ScriptPath)`""
+            $sc.WorkingDirectory = $Script:ScriptDir
+            $sc.IconLocation     = Resolve-ShortcutIconLocation
+            $sc.Description      = 'Monster Silent / Performance Mode Toggle'
+            $sc.Save()
+
+            # Enable "Run as Administrator" flag (SLDF_RUNAS_USER = 0x20)
+            $bytes = [System.IO.File]::ReadAllBytes($targetLnk)
+            $bytes[0x15] = $bytes[0x15] -bor 0x20
+            [System.IO.File]::WriteAllBytes($targetLnk, $bytes)
+
+            try {
+                Initialize-ShellNotifyType
+                [MonsterSilent.ShellHelper.NativeMethods]::SHChangeNotify(0x00000002, 0x3005, $targetLnk, $null)
+            } catch { }
+
+            Write-Step 'OK' "Desktop shortcut created: $targetLnk"
+        } catch {
+            Write-Step 'ERROR' "Failed to create Desktop shortcut: $($_.Exception.Message)"
+        } finally {
+            if ($null -ne $wsh) {
+                try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh) } catch { }
+            }
+        }
+    }
+
+    Write-Host ''
+    Write-Host 'Setup complete!' -ForegroundColor Green
+    Write-Host 'Double-click the Desktop shortcut anytime to toggle between Silent and Performance.' -ForegroundColor Cyan
+    Write-Host 'Note: Keep this folder in place so the shortcut can find its script and icon.' -ForegroundColor DarkGray
+    Write-Host ''
+    if (-not $NoPause) {
+        [void](Read-Host 'Press Enter to close')
+    }
+}
+
+function Invoke-UninstallRoutine {
+    try { $Host.UI.RawUI.WindowTitle = 'Monster Silent Mode - Uninstall' } catch { }
+
+    $planName = $Script:Config.CustomPlanName
+    $balanced = $Script:Config.BalancedBaseGuid
+
+    Write-Host ''
+    Write-Host '======================================================' -ForegroundColor Yellow
+    Write-Host '  MONSTER SILENT MODE - UNINSTALL' -ForegroundColor Yellow
+    Write-Host '======================================================' -ForegroundColor Yellow
+    Write-Host ''
+
+    # 1. Restore Performance mode first if in Silent mode (check state.json AND live state)
+    $saved      = Read-SavedState
+    $gpus       = Get-LaptopGpuAdapters
+    $ccInfo     = Get-ControlCenterInfo
+    $ccState    = Get-ControlCenterPage1State -CcInfo $ccInfo
+    $activePlan = Get-ActivePowerPlanGuid
+    $customGuid = Find-PowerPlanGuidByName -PlanName $planName
+
+    $isSilent = (
+        ((Get-ObjProp $saved 'Mode' '') -eq 'SILENT') -or
+        ($null -ne $ccState -and $ccState.PowerMode -in @($Script:Config.CcModeQuiet, $Script:Config.CcModeQuietPlus)) -or
+        ($null -ne $gpus.Dgpu -and $gpus.Dgpu.Status -in @('Disconnected', 'Disabled')) -or
+        ($customGuid -and $activePlan -eq $customGuid)
+    )
+    if ($isSilent) {
+        Write-Host '[INFO] System appears to be in Silent mode; restoring Performance mode first...' -ForegroundColor Cyan
+        Enable-PerformanceMode
+    }
+
+    # 2. Delete all dedicated 'Monster Silent Battery' power plans (switch to Balanced first only if active)
+    $listRes = Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/list')
+    $escaped = [regex]::Escape($planName)
+    $planMatches = [regex]::Matches($listRes.Text, "([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\s+\($escaped\)")
+    if ($planMatches.Count -gt 0) {
+        $activeRes = Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/getactivescheme')
+        foreach ($m in $planMatches) {
+            $planGuid = $m.Groups[1].Value.ToLowerInvariant()
+            if ($planGuid -eq $balanced) { continue }
+            if ($activeRes.Text -match [regex]::Escape($planGuid)) {
+                [void](Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/setactive', $balanced))
+            }
+            $delRes = Invoke-NativeCommand -FilePath 'powercfg.exe' -Arguments @('/delete', $planGuid)
+            if ($delRes.ExitCode -eq 0) {
+                Write-Step 'OK' "Removed dedicated power plan '$planName' ($planGuid)."
+            } else {
+                Write-Step 'WARN' "Could not remove power plan '$planName' ($planGuid)."
+            }
+        }
+    } else {
+        Write-Step 'SKIP' "Power plan '$planName' does not exist."
+    }
+
+    # 3. Remove Desktop shortcuts belonging to this tool and notify Explorer
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    if ($desktop -and (Test-Path -LiteralPath $desktop)) {
+        $wsh = $null
+        try {
+            $wsh = New-Object -ComObject WScript.Shell
+            $removedCount = 0
+            foreach ($f in @(Get-ChildItem -LiteralPath $desktop -Filter '*.lnk' -File -ErrorAction SilentlyContinue)) {
+                if (Test-IsOurShortcut -ShortcutPath $f.FullName -WshShell $wsh) {
+                    try {
+                        Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+                        try {
+                            Initialize-ShellNotifyType
+                            [MonsterSilent.ShellHelper.NativeMethods]::SHChangeNotify(0x00000004, 0x3005, $f.FullName, $null)
+                        } catch { }
+                        Write-Step 'OK' "Removed Desktop shortcut: $($f.Name)"
+                        $removedCount++
+                    } catch {
+                        Write-Step 'WARN' "Could not remove Desktop shortcut: $($f.Name)"
+                    }
+                }
+            }
+            if ($removedCount -eq 0) {
+                Write-Step 'SKIP' 'No matching Desktop shortcut found.'
+            }
+        } finally {
+            if ($null -ne $wsh) {
+                try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh) } catch { }
+            }
+        }
+    }
+
+    # 4. Clean up local state and log files
+    foreach ($fn in @('state.json', 'history.log')) {
+        $fp = Join-Path $Script:ScriptDir $fn
+        if (Test-Path -LiteralPath $fp) {
+            Remove-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue
+            Write-Host "[OK]    Removed $fn." -ForegroundColor Green
+        }
+    }
+
+    Write-Host ''
+    Write-Host 'Uninstall complete! You can now safely delete this folder.' -ForegroundColor Green
+    Write-Host ''
+    if (-not $NoPause) {
+        [void](Read-Host 'Press Enter to close')
+    }
 }
 
 # ==============================================================================
@@ -1937,7 +2442,7 @@ if (-not $DryRun -and -not (Test-IsAdmin)) {
 }
 
 if ($EnsurePlanOnly) {
-    $created = Ensure-OptimizedBatteryPowerPlan
+    $created = Ensure-OptimizedBatteryPowerPlan -ForceReset:$ResetPlan
     if ($null -eq $created) { exit 1 }
     exit 0
 }
@@ -1949,6 +2454,15 @@ try {
     if (-not $mutexCreated) {
         Write-Host '[WARN] This tool is already running. Please wait for the previous run to finish.' -ForegroundColor Yellow
         if (-not $NoPause) { Start-Sleep -Seconds 3 }
+        exit 0
+    }
+
+    if ($Install) {
+        Invoke-InstallRoutine
+        exit 0
+    }
+    if ($Uninstall) {
+        Invoke-UninstallRoutine
         exit 0
     }
 
