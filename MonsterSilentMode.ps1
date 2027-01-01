@@ -969,16 +969,29 @@ function Ensure-ControlCenterBackendReady {
         }
     }
 
-    $fn = Get-Process -Name 'FnKey' -ErrorAction SilentlyContinue
+    $fn = Get-Process -Name 'FnKey' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $fn -and $CcInfo.AddFnPath -and (Test-Path -LiteralPath $CcInfo.AddFnPath)) {
         try {
             Start-Process -FilePath $CcInfo.AddFnPath -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
             for ($w = 0; $w -lt 12; $w++) {
                 Start-Sleep -Milliseconds 500
-                if (Get-Process -Name 'FnKey' -ErrorAction SilentlyContinue) {
+                $fn = Get-Process -Name 'FnKey' -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($null -ne $fn) {
                     Start-Sleep -Seconds 1
                     break
                 }
+            }
+        } catch { }
+    }
+
+    # Wait briefly if FnKey just launched (e.g., right after Windows boot/login) so it finishes init
+    if ($null -ne $fn) {
+        try {
+            $ageSec = ((Get-Date) - $fn.StartTime).TotalSeconds
+            if ($ageSec -ge 0 -and $ageSec -lt 14) {
+                $waitSec = [int][Math]::Ceiling(14 - $ageSec)
+                Write-Step 'INFO' "Control Center backend just started; waiting ${waitSec}s for initialization..."
+                Start-Sleep -Seconds $waitSec
             }
         } catch { }
     }
@@ -1187,6 +1200,41 @@ function Set-ControlCenterSilentGpuOff {
         }
     }
 
+    # Retry Quiet mode command once if Control Center missed it (e.g., busy right after boot)
+    if (-not $modeConfirmed) {
+        $retrySuppressed = $false
+        $retrySent       = $false
+        try {
+            Write-Log 'Retrying Control Center Quiet Mode command (OutLog).'
+            $retrySuppressed = Set-ControlCenterAppSettingByte -CcInfo $CcInfo -Page 1 -Offset 5 -Value 1
+            $retrySent = Send-ControlCenterEvent -LogName $Script:Config.OutLogName -Source $Script:Config.OutLogSource -Message 'clevocc30^101^4'
+            if ($retrySent) {
+                for ($p = 0; $p -lt 6; $p++) {
+                    Start-Sleep -Milliseconds 150
+                    if (Confirm-FnKeyQuietPopupIfVisible) {
+                        Write-Log 'Auto-confirmed FnKey GPU confirmation dialog on retry.'
+                        break
+                    }
+                }
+            }
+        } finally {
+            if ($retrySuppressed) {
+                $restoreVal = if ($retrySent) { [byte]0 } else { [byte]$origNvOffDis }
+                [void](Set-ControlCenterAppSettingByte -CcInfo $CcInfo -Page 1 -Offset 5 -Value $restoreVal)
+            }
+        }
+        if ($retrySent) {
+            for ($r = 0; $r -lt 5; $r++) {
+                Start-Sleep -Milliseconds 850
+                $g = Get-PnpDeviceById -InstanceId $Gpus.Dgpu.InstanceId
+                $c = Get-ControlCenterPage1State -CcInfo $CcInfo
+                if ($null -eq $g -or $g.Status -eq 'Disconnected') { $gpuDisconnected = $true }
+                if ($null -ne $c -and $c.PowerMode -in @($Script:Config.CcModeQuietPlus, $Script:Config.CcModeQuiet)) { $modeConfirmed = $true }
+                if ($gpuDisconnected -and $modeConfirmed) { break }
+            }
+        }
+    }
+
     # Clear LockPowerMode if stuck
     $cAfter = Get-ControlCenterPage1State -CcInfo $CcInfo
     if ($null -ne $cAfter -and $cAfter.LockPowerMode -ne 0) {
@@ -1292,16 +1340,24 @@ function Set-ControlCenterPerformanceGpuOn {
         if ($gpuStarted -and $perfSet) { break }
     }
 
-    # Failsafe: explicitly trigger cc30wk.exe 0x0013 1 if GPU did not wake up yet
-    if (-not $gpuStarted -and $null -ne $Gpus.Dgpu -and $CcInfo.Cc30Wk) {
-        [void](Send-ControlCenterEvent -LogName $Script:Config.InLogName -Source $Script:Config.InLogSource -Message "w_arg254^$($CcInfo.Cc30Wk) 0x0013 1")
+    # Failsafe: retry Performance mode command and/or wake GPU if either step was missed
+    if (-not $perfSet -or -not $gpuStarted) {
+        if (-not $perfSet) {
+            Write-Log 'Retrying Control Center Performance Mode command (OutLog).'
+            [void](Send-ControlCenterEvent -LogName $Script:Config.OutLogName -Source $Script:Config.OutLogSource -Message 'clevocc30^101^2')
+        }
+        if (-not $gpuStarted -and $null -ne $Gpus.Dgpu -and $CcInfo.Cc30Wk) {
+            [void](Send-ControlCenterEvent -LogName $Script:Config.InLogName -Source $Script:Config.InLogSource -Message "w_arg254^$($CcInfo.Cc30Wk) 0x0013 1")
+        }
         for ($i = 0; $i -lt 8; $i++) {
             Start-Sleep -Milliseconds 850
-            $g = Get-PnpDeviceById -InstanceId $Gpus.Dgpu.InstanceId
-            if ($null -ne $g -and $g.Status -eq 'Started') {
-                $gpuStarted = $true
-                break
+            if ($null -ne $Gpus.Dgpu) {
+                $g = Get-PnpDeviceById -InstanceId $Gpus.Dgpu.InstanceId
+                if ($null -ne $g -and $g.Status -eq 'Started') { $gpuStarted = $true }
             }
+            $c = Get-ControlCenterPage1State -CcInfo $CcInfo
+            if ($null -ne $c -and $c.PowerMode -eq $Script:Config.CcModePerformance) { $perfSet = $true }
+            if ($gpuStarted -and $perfSet) { break }
         }
     }
 
